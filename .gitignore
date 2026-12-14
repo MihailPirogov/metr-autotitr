@@ -1,0 +1,54 @@
+# секреты — никогда в репозиторий
+.env
+*.env
+key.txt
+*key*.txt
+*.pem
+*.token
+secrets/
+
+# рабочие данные конвейера
+pipeline/logs/
+pipeline/state/
+pipeline/work/
+pipeline/work_backlog/
+pipeline/models/
+pipeline/test_frames/
+pipeline/venv/
+pipeline/*.lock
+pipeline/settings.ini
+pipeline/glossary.txt
+pipeline/backlog_exclude.txt
+pipeline/ru_words_cp1251.txt
+*.log
+*.log.*
+
+# титры и медиа
+*.srt
+*.metrsrt
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.wav
+
+# сборка и окружения
+venv/
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+pkg_*/
+*.spec
+libmpv-2.dll
+vulkan-1.dll
+mpv*.7z
+
+# резервные копии и тесты
+*.bak
+*.bak_*
+*.orig
+test_*
+ts[0-9]*.py
+*.dmp

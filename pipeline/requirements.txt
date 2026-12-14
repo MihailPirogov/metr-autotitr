@@ -1,0 +1,9 @@
+# Python 3.10+ (проверено на 3.10), Windows 10/11, NVIDIA GPU (CUDA 12)
+faster-whisper>=1.2
+ctranslate2>=4.9
+numpy
+requests
+# библиотеки CUDA для ctranslate2 (подхватываются из venv, см. setup_cuda_dlls в autotitr.py)
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cuda-nvrtc-cu12
