@@ -10,7 +10,7 @@
 
 1. **«На титр»** (`pipeline/autotitr.py`): кладёте видео в сетевую папку — через несколько минут рядом в `Готово\` лежат `<имя>.srt` и копия ролика со вшитыми титрами (`<имя>_титры.mp4`). Оригинал не меняется.
 2. **Архив** (`pipeline/backlog.py`): обходит папки архива, для каждого видео без титров рядом кладёт `<имя>.metrsrt` (внутри обычный SRT), ничего не рендерит и не двигает. Потом следит за новыми файлами.
-3. **Окно статуса** (`pipeline/backlog_gui.py`): сколько видео, сколько готово, идут ли запросы к DeepSeek, баланс, скорость и оценка времени, кнопки «Остановить», «Запустить обработчик», «Перераспознать…».
+3. **Окно статуса** (`pipeline/backlog_gui.py`): сколько видео, сколько готово, идут ли запросы к DeepSeek, скорость и оценка времени, кнопки «Остановить», «Запустить обработчик», «Перераспознать…».
 4. **Отсмотр титров** (`reviewer/`): настольная программа для людей. Список видео с титрами, плеер с титрами поверх картинки, редактор реплик, отметки «отсмотрено», блокировки на общем ресурсе, резервные копии. Всё собирается в один `MetrReview.exe` — он лежит в [Releases](../../releases).
 
 ## Результат (14.12.2026, один компьютер с RTX A4000)
@@ -24,7 +24,6 @@
 | Исключено вручную (марийские передачи) | 1 445 |
 | Ошибка | 1 |
 | Распознавание | ≈ 20–24× быстрее реального времени (по логам: 1 072 ч звука за 45 ч работы GPU) |
-| Вычитка DeepSeek | около 40 юаней на весь архив |
 
 ![Окно статуса](docs/img/status-window.png)
 
@@ -156,6 +155,6 @@ docs/img/    скриншоты
 
 - **Pipeline (`pipeline/`).** ffmpeg → faster-whisper **large-v3** on an NVIDIA GPU (batched inference, VAD) → hallucination filter (“Subtitles by DimaTorzok”, etc.) and re-check of silent gaps where VAD hears speech but no words came out → Russian / non-Russian detection (Whisper language windows + dictionary hit ratio) → cue splitting (≤ 75 chars per cue, ≤ 2 lines) → **DeepSeek** proofreading with a glossary of names → `.metrsrt` sidecar (plain SRT with a custom extension, so players do not pick it up silently). A separate “На титр” folder watcher also burns subtitles into a copy of the video. A GPU lock lets both jobs share one card; a status window shows progress, DeepSeek health/balance and ETA.
 - **Reviewer app (`reviewer/`).** Tkinter + libmpv, packaged as a single portable `MetrReview.exe` (see Releases). Library with filters, live subtitle overlay, cue editor, hotkeys, atomic saves, central backups, per-file locks and statuses on a shared folder, and protection so the pipeline never overwrites human-edited files. The UI is in Russian.
-- **Numbers.** 7 598 archive videos in the queue, 7 052 subtitled, 317 without speech, 228 non-Russian, 1 445 deliberately excluded (Mari-language programmes); recognition runs about 20–24× real time on one RTX A4000; DeepSeek proofreading of the whole archive cost roughly 40 CNY.
+- **Numbers.** 7 598 archive videos in the queue, 7 052 subtitled, 317 without speech, 228 non-Russian, 1 445 deliberately excluded (Mari-language programmes); recognition runs about 20–24× real time on one RTX A4000.
 - **Setup.** Windows 10/11, Python 3.10+, CUDA 12 GPU, ffmpeg, DeepSeek API key kept **outside** the repo (`DEEPSEEK_API_KEY` or `DEEPSEEK_KEY_FILE`). Paths are configured through environment variables (`AUTOTITR_WATCH`, `METR_ARCHIVE_ROOTS`, `METR_REVIEW_DIR`, …); the bundled defaults are examples from the author’s network share.
 - **License:** MIT. Author: Mikhail Pirogov, PirogovLab — https://pirogovlab.ru
