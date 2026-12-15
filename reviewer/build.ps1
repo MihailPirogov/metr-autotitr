@@ -1,4 +1,4 @@
-# Сборка одного файла MetrReview.exe (PyInstaller --onefile).
+﻿# Сборка одного файла MetrReview.exe (PyInstaller --onefile).
 # Перед сборкой положите рядом с app.py:
 #   libmpv-2.dll  — libmpv x86_64 (например, mpv-dev от shinchiro: https://sourceforge.net/projects/mpv-player-windows/files/libmpv/)
 #   vulkan-1.dll  — загрузчик Vulkan, нужен libmpv (скопируйте из C:\Windows\System32)
