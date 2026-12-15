@@ -52,3 +52,8 @@ mpv*.7z
 test_*
 ts[0-9]*.py
 *.dmp
+
+# настройки конкретной установки
+pipeline/config.ini
+config.ini
+pipeline/dictionaries/*/terms.local.txt

@@ -1,17 +1,45 @@
 # -*- coding: utf-8 -*-
 r"""
 review_guard.py — общий модуль программы «Отсмотр титров» и конвейера автотитров.
-Центральное хранилище статусов: \\Video\H\_титры_отсмотр\
+Центральное хранилище статусов и правок на общем ресурсе: METR_REVIEW_DIR, иначе config.ini [папки] отсмотр, иначе state\review рядом с программой
   status\<ключ>.json  — отметка «правки сохранены» / «отсмотрено» (такой файл конвейер НЕ перезаписывает)
   locks\<ключ>.json   — кто сейчас правит файл (с «пульсом», устаревает через 3 минуты)
   backups\            — исходные версии титров (до первой правки), по относительному пути
   journal\<имя>.log   — журнал действий
 Файл должен быть одинаковым у программы отсмотра (reviewer/) и у конвейера (pipeline/).
 """
-import os, re, hashlib, json, ctypes
+import os, re, sys, hashlib, json, ctypes
 
-# Центральная папка статусов/замков/копий на общем ресурсе; свою задайте METR_REVIEW_DIR
-CENTRAL = os.environ.get("METR_REVIEW_DIR", r"\\Video\H\_титры_отсмотр")
+def _central():
+    v = os.environ.get("METR_REVIEW_DIR", "").strip()
+    if v:
+        return v
+    try:    # config.ini конвейера, если модуль лежит рядом с ним (pipeline/)
+        sys_path_dir = os.path.dirname(os.path.abspath(__file__))
+        cands = [os.environ.get("METR_AUTOTITR_CONFIG")]
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            cands += [os.path.join(exe_dir, "config.ini"), os.path.join(exe_dir, "pipeline", "config.ini")]
+        cands += [os.path.join(sys_path_dir, "config.ini"), os.path.join(os.path.dirname(sys_path_dir), "pipeline", "config.ini")]
+        ini = next((c for c in cands if c and os.path.exists(c)), None)
+        if ini:
+            import configparser
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.read(ini, encoding="utf-8-sig")
+            v = cp.get("папки", "отсмотр", fallback="").strip().strip('"')
+            if v:
+                v = os.path.expandvars(v)
+                return v if os.path.isabs(v) or v.startswith("\\\\") else os.path.join(os.path.dirname(os.path.abspath(ini)), v)
+    except Exception:
+        pass
+    if getattr(sys, "frozen", False):   # MetrReview.exe: папка рядом с exe
+        here = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "state", "review")
+
+
+CENTRAL = _central()
 STATUS_DIR = os.path.join(CENTRAL, "status")
 LOCK_DIR = os.path.join(CENTRAL, "locks")
 BACKUP_DIR = os.path.join(CENTRAL, "backups")

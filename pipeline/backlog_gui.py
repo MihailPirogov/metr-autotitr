@@ -9,6 +9,13 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import redo_queue as rq
+import config as cfg
+
+
+def _initial_dir():
+    """Начальная папка диалогов «Перераспознать»: первая архивная папка из config.ini."""
+    roots = rq.ROOTS
+    return roots[0][1] if roots else str(cfg.watch_folder())
 STATUS = BASE / "state" / "backlog_status.json"
 STOPF = BASE / "state" / "backlog.stop"
 LOG = BASE / "logs" / "backlog.log"
@@ -163,6 +170,166 @@ def write_line_max(n):
     os.replace(tmp, SETTINGS)
 
 
+
+# ───────── сегодня: обработано файлов и расходы DeepSeek ─────────
+import threading
+
+LOGS_DIR = BASE / "logs"
+SPEND = BASE / "state" / "deepseek_spend.json"
+BAL_POLL_S = 180          # опрос баланса не чаще раза в 3 минуты
+_today_cache = {"key": None, "val": (0, 0, 0)}
+
+
+def _log_files():
+    fs = [LOGS_DIR / "backlog.log"] + sorted(LOGS_DIR.glob("backlog.log.*"))
+    return [f for f in fs if f.exists()]
+
+
+def today_counts():
+    """(готово, без речи, не русский) с местной полуночи — по строкам logs/backlog*.log.
+    «готово» = записаны титры .metrsrt (включая перераспознанные). Пропущенные считаются отдельно."""
+    day = time.strftime("%Y-%m-%d")
+    files = _log_files()
+    try:
+        key = (day, tuple((str(f), f.stat().st_size, f.stat().st_mtime) for f in files))
+    except OSError:
+        key = None
+    if key is not None and key == _today_cache["key"]:
+        return _today_cache["val"]
+    done = nos = nru = 0
+    seen_done, seen_skip = set(), set()
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                for bl in fh:
+                    if not bl.startswith(day.encode()):
+                        continue
+                    line = bl.decode("utf-8", "replace").rstrip("\r\n")
+                    if "=== готово: " in line:
+                        if line not in seen_done:
+                            seen_done.add(line)
+                            done += 1
+                    elif " нет речи: " in line or " не русский: " in line:
+                        if line in seen_skip:
+                            continue
+                        seen_skip.add(line)
+                        if " нет речи: " in line:
+                            nos += 1
+                        else:
+                            nru += 1
+        except OSError:
+            pass
+    _today_cache["key"] = key
+    _today_cache["val"] = (done, nos, nru)
+    return done, nos, nru
+
+
+def _midnight(ts):
+    lt = time.localtime(ts)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def _fetch_balance():
+    """Баланс DeepSeek по валютам. Ключ читается здесь и никуда не выводится."""
+    import requests
+    import autotitr as _at      # тот же порядок поиска ключа, что у конвейера (config.ini, переменные окружения)
+    key = (_at.load_key() or "").strip()
+    if not key:
+        raise RuntimeError("nokey")
+    r = requests.get("https://api.deepseek.com/user/balance", headers={"Authorization": f"Bearer {key}"}, timeout=30)
+    r.raise_for_status()
+    j = r.json()
+    out = {}
+    for b in j.get("balance_infos") or []:
+        out[b.get("currency") or "?"] = dict(total=float(b.get("total_balance") or 0),
+                                             topped=float(b.get("topped_up_balance") or 0),
+                                             granted=float(b.get("granted_balance") or 0))
+    return out
+
+
+class SpendTracker(threading.Thread):
+    """Раз в BAL_POLL_S опрашивает баланс и ведёт историю в state/deepseek_spend.json.
+    Потрачено за день = баланс на начало дня − текущий + пополнения (рост topped_up/granted)."""
+    daemon = True
+
+    def __init__(self):
+        super().__init__(name="spend")
+        self.lock = threading.Lock()
+        self.data = self._load()
+        self.err = None
+
+    def _load(self):
+        try:
+            return json.loads(SPEND.read_text(encoding="utf-8"))
+        except Exception:
+            return {"samples": []}
+
+    def _save(self):
+        tmp = SPEND.with_name(SPEND.name + ".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, SPEND)
+
+    def run(self):
+        while True:
+            try:
+                bal = _fetch_balance()
+                now = time.time()
+                with self.lock:
+                    s = self.data.setdefault("samples", [])
+                    s.append({"ts": now, "bal": bal})
+                    cut = now - 8 * 86400
+                    self.data["samples"] = [x for x in s if x.get("ts", 0) >= cut]
+                    self._save()
+                    self.err = None
+            except Exception as ex:
+                self.err = type(ex).__name__
+            time.sleep(BAL_POLL_S)
+
+    def summary(self):
+        with self.lock:
+            samples = sorted(self.data.get("samples", []), key=lambda x: x.get("ts", 0))
+            err = self.err
+        if not samples:
+            return None
+        now = time.time()
+        mid = _midnight(now)
+        before = [x for x in samples if x["ts"] < mid]
+        today = [x for x in samples if x["ts"] >= mid]
+        if before:
+            start, since = before[-1], None
+        elif today:
+            start = today[0]
+            since = start["ts"] if start["ts"] - mid > 600 else None
+        else:
+            return None
+        cur = samples[-1]
+        seq = [start] + [x for x in today if x["ts"] > start["ts"]]
+        curs = set()
+        for x in seq:
+            curs |= set(x["bal"].keys())
+        res = {}
+        for c in curs:
+            top = 0.0
+            for a, b in zip(seq, seq[1:]):
+                ba, bb = a["bal"].get(c), b["bal"].get(c)
+                if not ba or not bb:
+                    continue
+                dt = (bb["topped"] - ba["topped"]) + (bb["granted"] - ba["granted"])
+                if dt > 0.0001:
+                    top += dt
+                elif bb["total"] - ba["total"] > 0.0001:
+                    top += bb["total"] - ba["total"]
+            s0 = start["bal"].get(c, {}).get("total", 0.0)
+            s1 = cur["bal"].get(c, {}).get("total", 0.0)
+            res[c] = dict(spent=max(0.0, s0 - s1 + top), topup=top, now=s1, start=s0)
+        return dict(cur=res, since=since, ts=cur["ts"], err=err, stale=now - cur["ts"] > 3 * BAL_POLL_S)
+
+
+def _money(v, c):
+    s = f"{v:.2f}".replace(".", ",")
+    return f"{s} {'¥' if c == 'CNY' else '$' if c == 'USD' else c}"
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -201,7 +368,9 @@ class App(tk.Tk):
         self.pb = ttk.Progressbar(box, style="Big.Horizontal.TProgressbar", maximum=100)
         self.pb.pack(fill="x")
         self.lbl_total = ttk.Label(box, text="", font=FONT_B)
-        self.lbl_total.pack(anchor="w", pady=(6, 4))
+        self.lbl_total.pack(anchor="w", pady=(6, 2))
+        self.lbl_today = ttk.Label(box, text="", font=FONT_B)
+        self.lbl_today.pack(anchor="w", pady=(0, 4))
         cols = ("folder", "total", "done", "remaining", "errors", "nospeech", "notru", "excluded")
         self.tree = ttk.Treeview(box, columns=cols, show="headings", height=3)
         for c, t, w in (("folder", "Папка", 250), ("total", "Видео", 90), ("done", "Готово", 90),
@@ -244,6 +413,8 @@ class App(tk.Tk):
         self.lbl_dscnt.pack(anchor="w")
         self.lbl_dserr = ttk.Label(dsf, text="", foreground="#b00020", wraplength=400, justify="left")
         self.lbl_dserr.pack(anchor="w")
+        self.lbl_spent = ttk.Label(dsf, text="", font=FONT_B, wraplength=400, justify="left")
+        self.lbl_spent.pack(anchor="w", pady=(4, 0))
 
         spf = ttk.LabelFrame(mid, text="Скорость и время", padding=10)
         spf.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=6)
@@ -286,6 +457,9 @@ class App(tk.Tk):
         ttk.Button(bt, text="Запустить обработчик", command=self.start_worker).pack(side="right", padx=8)
         ttk.Button(bt, text="Остановить", command=self.stop_worker).pack(side="right", padx=8)
 
+        self.spend = SpendTracker()
+        self.spend.start()
+
         self.after(100, self.refresh)
 
     # ───────── перераспознать ─────────
@@ -313,13 +487,13 @@ class App(tk.Tk):
         kw = {}
         if kind == "file":
             p = filedialog.askopenfilename(parent=self, title="Выберите видео",
-                                           initialdir=r"\\Video\H\Новости\Сюжеты",
+                                           initialdir=_initial_dir(),
                                            filetypes=[("Видео", "*.mp4 *.mov *.mkv *.avi *.mxf *.mpg *.mpeg *.ts *.m2ts *.m4v *.wmv *.webm"), ("Все файлы", "*.*")])
             if not p:
                 return
             kw["path"] = p
         elif kind == "folder":
-            p = filedialog.askdirectory(parent=self, title="Выберите папку", initialdir=r"\\Video\H")
+            p = filedialog.askdirectory(parent=self, title="Выберите папку", initialdir=_initial_dir())
             if not p:
                 return
             kw["path"] = p
@@ -487,6 +661,16 @@ class App(tk.Tk):
             self.tree.insert("", "end", values=(f["name"], f["total"], f["done"], f["remaining"], f["errors"], f["nospeech"], f.get("not_russian", 0), f.get("excluded", 0)))
         self.tree.insert("", "end", values=("ИТОГО", t["total"], t["done"], t["remaining"], t["errors"], t["nospeech"], t.get("not_russian", 0), t.get("excluded", 0)), tags=("tot",))
         self.tree.tag_configure("tot", font=FONT_B)
+        try:
+            td, tn, tr = today_counts()
+            extra = []
+            if tn:
+                extra.append(f"без речи: {tn}")
+            if tr:
+                extra.append(f"не русский: {tr}")
+            self.lbl_today.config(text=f"Сегодня обработано: {td}" + (f"   (пропущено — {', '.join(extra)})" if extra else ""))
+        except Exception as ex:
+            self.lbl_today.config(text=f"Сегодня обработано: — ({ex})")
 
         c = s["current"]
         a, d, rd = c.get("recognizing"), c.get("proofreading"), c.get("reading")
@@ -542,6 +726,23 @@ class App(tk.Tk):
         btxt = (f"\nБаланс DeepSeek: {bal.get('total')} {bal.get('currency') or ''}" if bal and bal.get("total") is not None else "")
         self.lbl_dscnt.config(text=f"Всего запросов: {k['calls']}   удачных: {k['ok']}   ошибок: {k['err']}{btxt}")
         self.lbl_dserr.config(text=(f"Ошибка ({clock(k['last_error_ts'])}): {short(k['last_error'], 120)}" if k.get("last_error") and (k["state"] != "ok") else ""))
+
+        try:
+            sm = self.spend.summary()
+            if sm:
+                cs = [c for c in ("CNY", "USD") if c in sm["cur"]] + [c for c in sm["cur"] if c not in ("CNY", "USD")]
+                used = [c for c in cs if sm["cur"][c]["spent"] > 0 or sm["cur"][c]["now"] > 0 or sm["cur"][c]["start"] > 0] or cs[:1]
+                sp_txt = " + ".join(_money(sm["cur"][c]["spent"], c) for c in used)
+                tup = [c for c in cs if sm["cur"][c]["topup"] > 0]
+                if tup:
+                    sp_txt += " (пополнено: " + " + ".join(_money(sm["cur"][c]["topup"], c) for c in tup) + ")"
+                if sm["since"]:
+                    sp_txt += f" (с {clock(sm['since'])[:5]})"
+                self.lbl_spent.config(text=f"Потрачено сегодня: {sp_txt}")
+            else:
+                self.lbl_spent.config(text="Потрачено сегодня: считаю…" + (f" (баланс недоступен: {self.spend.err})" if self.spend.err else ""))
+        except Exception as ex:
+            self.lbl_spent.config(text=f"Потрачено сегодня: — ({ex})")
 
         e, sp = s["eta"], s["speed"]
         if t["remaining"] == 0:

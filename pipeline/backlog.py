@@ -30,21 +30,21 @@ BASE = at.BASE
 STATE = at.STATE
 BWORK = BASE / "work_backlog"
 BWORK.mkdir(exist_ok=True)
-ROOTS = rq.ROOTS      # архивные папки: см. METR_ARCHIVE_ROOTS в redo_queue.py
+ROOTS = rq.ROOTS      # архивные папки: config.ini [папки] архив или METR_ARCHIVE_ROOTS
 STATUS = STATE / "backlog_status.json"
 FAILED = STATE / "backlog_failed.json"
 DURS = STATE / "backlog_durations.json"
 INFLIGHT = STATE / "backlog_inflight.json"
-EXCL = BASE / "backlog_exclude.txt"
-OUT_EXT = ".metrsrt"                 # титры архива: <имя видео>.metrsrt (внутри SRT), чтобы плееры не подхватывали
+EXCL = at.cfg.exclude_file()
+OUT_EXT = at.cfg.out_ext()                 # титры архива: <имя видео>.metrsrt (внутри SRT), чтобы плееры не подхватывали
 STOP = STATE / "backlog.stop"        # флаг «Остановить» из окна статуса
 NOMONEY_RETRY = 300
 SKIP_DIRS = {"#recycle", "@eadir", "$recycle.bin", "system volume information", ".@__thumb"}
-MIN_AGE = 300          # файл должен «отлежаться» (с последнего изменения/создания), с
-RESCAN = 120           # период повторного обхода папок, с
+MIN_AGE = at.cfg.min_age()    # файл должен «отлежаться» (с последнего изменения/создания), с
+RESCAN = at.cfg.rescan()      # период повторного обхода папок, с
 DEFAULT_X = 15.0       # предварительная скорость, × реального времени, пока нет статистики
 MAX_ATTEMPTS = 3
-BATCH_SIZE = 16
+BATCH_SIZE = at.cfg.batch_size()
 
 # ───────── лог: отдельный файл, чтобы не смешивать с «На титр» ─────────
 for _h in list(at.log.handlers):
@@ -499,6 +499,28 @@ def get_glossary():
     return _glos[1]
 
 
+def _transcribe_seq(model, item):
+    glossary = get_glossary()
+    pg = at.prompt_glossary(glossary) if glossary else []
+    prompt = ("Термины и имена: " + ", ".join(pg) + ".") if pg else None
+    segs, info = model.transcribe(
+        str(item["wav"]), language="ru", beam_size=5, vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),
+        word_timestamps=True, condition_on_previous_text=False, initial_prompt=prompt)
+    total = float(info.duration or item["dur"] or 1)
+    words = []
+    for s in segs:
+        P["asr"]["progress"] = max(0.0, min(0.97, float(s.end) / total))
+        words += af.seg_words(s)
+    try:
+        words, holes, added = af.refill(model, item["wav"], words, log=log.info)
+        if added:
+            log.info("дозаполнено слов: %d (дыр в речи: %d) — %s", added, holes, item["name"])
+    except Exception as ex:
+        log.warning("дозаполнение не удалось (%s): %s", item["name"], ex)
+    return words
+
+
 def transcribe(item):
     model = at.get_model()
     if _pipe[0] is None:
@@ -506,6 +528,9 @@ def transcribe(item):
         _pipe[0] = BatchedInferencePipeline(model=model)
     # без initial_prompt: в пакетном режиме подсказка заставляла модель пропускать реплики;
     # словарь применяется на вычитке DeepSeek
+    if at.cfg.archive_sequential():
+        # config.ini [архив] режим_распознавания = последовательный: как в «На титр», с подсказкой из словаря
+        return _transcribe_seq(model, item)
     segs, info = _pipe[0].transcribe(
         str(item["wav"]), language="ru", beam_size=5, batch_size=BATCH_SIZE, vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),

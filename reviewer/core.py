@@ -6,9 +6,73 @@ import review_guard as G
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".mxf", ".mpg", ".mpeg", ".ts", ".m2ts", ".m4v", ".wmv", ".webm", ".flv", ".mts"}
 SUB_EXTS = (".metrsrt", ".srt")
 SKIP_DIRS = {"#recycle", "@eadir", "$recycle.bin", "system volume information", ".@__thumb", "_титры_отсмотр"}
-# Пример по умолчанию (папки ГАУК «МЭТР»); свои задаются в программе кнопкой «Добавить папку…» или METR_REVIEW_ROOTS="путь;путь"
-DEFAULT_ROOTS = [r"\\Video\H\Промограммы МЭТР", r"\\Video\H\Новости\Сюжеты", r"\\video\H\На титр\Готово"]
-GLOSSARY = os.environ.get("METR_GLOSSARY", r"\\video\H\На титр\словарь.txt")
+def _pipeline_config():
+    """config.ini конвейера (если программа лежит рядом с ним или путь задан METR_AUTOTITR_CONFIG)."""
+    here = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    cands = [os.environ.get("METR_AUTOTITR_CONFIG"), os.path.join(here, "config.ini"),
+             os.path.join(here, "pipeline", "config.ini"), os.path.join(os.path.dirname(here), "pipeline", "config.ini")]
+    for c in cands:
+        if c and os.path.exists(c):
+            try:
+                cp = configparser.ConfigParser(interpolation=None)
+                cp.optionxform = str
+                cp.read(c, encoding="utf-8-sig")
+                return c, cp
+            except Exception:
+                pass
+    return None, None
+
+
+def _cfg_get(section, option):
+    c, cp = _pipeline_config()
+    if cp is None:
+        return "", None
+    try:
+        return cp.get(section, option, fallback="").strip().strip('"'), c
+    except Exception:
+        return "", c
+
+
+def _abs(v, base_file):
+    v = os.path.expandvars(v)
+    if os.path.isabs(v) or v.startswith("\\\\"):
+        return v
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(base_file)), v))
+
+
+def _default_roots():
+    """Папки библиотеки по умолчанию: архивные папки и «На титр»\Готово из config.ini. Свои — кнопкой «Добавить папку…»."""
+    roots = []
+    raw, c = _cfg_get("папки", "архив")
+    for part in raw.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, p = part.partition("=")
+        if not sep or (len(name) == 1 and p[:1] in ("\\", "/")):
+            p = part
+        roots.append(_abs(p.strip().strip('"'), c))
+    watch, c2 = _cfg_get("папки", "на_титр")
+    if watch:
+        roots.append(os.path.join(_abs(watch, c2), "Готово"))
+    return roots
+
+
+def _default_glossary():
+    v = os.environ.get("METR_GLOSSARY", "").strip()
+    if v:
+        return v
+    shared, c = _cfg_get("словарь", "общий_словарь")
+    if shared:
+        return _abs(shared, c)
+    watch, c2 = _cfg_get("папки", "на_титр")
+    if watch:
+        return os.path.join(_abs(watch, c2), "словарь.txt")
+    return ""
+
+
+DEFAULT_ROOTS = _default_roots()
+GLOSSARY = _default_glossary()
 # settings.ini конвейера (из него берётся лимит символов); папка — переменной AUTOTITR_DIR, иначе берётся копия в центральной папке
 PIPELINE_INI = os.path.join(os.environ["AUTOTITR_DIR"], "settings.ini") if os.environ.get("AUTOTITR_DIR") else ""
 STALE_SEC = 180

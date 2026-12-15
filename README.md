@@ -1,160 +1,127 @@
-# metr-autotitr — автоматические титры для телеархива
+# METR AutoTitr — автоматические титры для телеканала
 
-Конвейер автоматических русских титров для телеканала и программа **«Отсмотр титров»**, в которой люди проверяют и правят результат. Сделано в ГАУК «МЭТР» (Йошкар-Ола), в декабре 2026 года по этой системе получили титры **7 052 видео** архива.
+**METR AutoTitr 2.0** — готовая система автоматических русских титров для телеканала: распознавание речи на видеокарте, вычитка языковой моделью DeepSeek с региональным словарём имён и названий, проверка титров людьми в программе **«Отсмотр титров»** и показ титров в эфире модулем для титровальной системы **SoftLab FDOnAir**. Сделано в ГАУК «МЭТР» (Йошкар-Ола). В декабре 2026 года по этой системе титры получили **7 093 видео** архива телеканала.
 
 > **English summary** is at the bottom of this page.
 
 ![Программа «Отсмотр титров»](docs/img/reviewer.png)
 
-## Что это делает
+## Состав
 
-1. **«На титр»** (`pipeline/autotitr.py`): кладёте видео в сетевую папку — через несколько минут рядом в `Готово\` лежат `<имя>.srt` и копия ролика со вшитыми титрами (`<имя>_титры.mp4`). Оригинал не меняется.
-2. **Архив** (`pipeline/backlog.py`): обходит папки архива, для каждого видео без титров рядом кладёт `<имя>.metrsrt` (внутри обычный SRT), ничего не рендерит и не двигает. Потом следит за новыми файлами.
-3. **Окно статуса** (`pipeline/backlog_gui.py`): сколько видео, сколько готово, идут ли запросы к DeepSeek, скорость и оценка времени, кнопки «Остановить», «Запустить обработчик», «Перераспознать…».
-4. **Отсмотр титров** (`reviewer/`): настольная программа для людей. Список видео с титрами, плеер с титрами поверх картинки, редактор реплик, отметки «отсмотрено», блокировки на общем ресурсе, резервные копии. Всё собирается в один `MetrReview.exe` — он лежит в [Releases](../../releases).
-
-## Результат (14.12.2026, один компьютер с RTX A4000)
-
-| | |
+| Часть | Что делает |
 |---|---|
-| Видео в очереди архива | 7 598 |
-| Готово | **7 052** |
-| Без речи | 317 |
-| Не русская речь | 228 |
-| Исключено вручную (марийские передачи) | 1 445 |
-| Ошибка | 1 |
-| Распознавание | ≈ 20–24× быстрее реального времени (по логам: 1 072 ч звука за 45 ч работы GPU) |
+| **«На титр»** (`pipeline/autotitr.py`) | Видео кладут в сетевую папку — рядом в `Готово\` появляются `<имя>.srt` и копия ролика со вшитыми титрами `<имя>_титры.mp4`. Оригинал не меняется. |
+| **Архив** (`pipeline/backlog.py`) | Фоновый обработчик: обходит архивные папки и кладёт рядом с каждым видео `<имя>.metrsrt` (обычный SRT со своим расширением), затем следит за новыми файлами. Ничего не рендерит и не перемещает. |
+| **Окно статуса** (`pipeline/backlog_gui.py`) | Сколько видео и сколько готово, что делается сейчас, работа DeepSeek, скорость и оценка времени, «Сегодня обработано», кнопки «Остановить», «Запустить обработчик», «Перераспознать…». |
+| **Отсмотр титров** (`reviewer/`) | Настольная программа для редакторов: библиотека, плеер с титрами, редактор реплик, отметки «отсмотрено», блокировки и резервные копии на общем ресурсе. Один файл `MetrReview.exe` — в [Releases](../../releases). |
+| **Эфирный модуль SoftLab** (`softlab-module/`) | Скрипт группы «Титры для слепых» для FDOnAir: читает `.metrsrt` рядом с роликом и показывает реплики в эфире одной строкой на плашке рядом с часами. |
+
+## Результаты
+
+| | 14.12.2026 | 15.12.2026 |
+|---|---|---|
+| Видео в очереди архива | 7 598 | 7 641 |
+| Готово с титрами | 7 052 | **7 093** |
+| Без речи | 317 | 319 |
+| Не русская речь | 228 | 228 |
+| Исключено по папкам (передачи на марийском языке) | 1 445 | 1 458 |
+
+- **Скорость распознавания:** в среднем ×23,7 к реальному времени на одной NVIDIA RTX A4000 (по журналам архивного обработчика: 1 076 ч звука за 45,4 ч работы распознавания, 11–15.12.2026).
+- **Качество:** доля ошибочных слов (WER) без вычитки — 2,3 % на 4 тестовых роликах (822 слова эталона), последовательный режим large-v3.
+- **Региональный словарь:** после его подключения заново обработаны 40 файлов за 14.12, текст изменился в 24 из них.
 
 ![Окно статуса](docs/img/status-window.png)
 
 ## Как это устроено
 
+```mermaid
+flowchart LR
+    A["Видео<br/>«На титр» / архив"] --> B["ffmpeg<br/>звук 16 кГц"]
+    B --> C["faster-whisper large-v3<br/>GPU, VAD"]
+    C --> D["Фильтр галлюцинаций<br/>и дозаполнение пропусков"]
+    D --> E{"Русская речь?"}
+    E -- нет --> X["Пропуск<br/>(в список)"]
+    E -- да --> F["Нарезка на титры<br/>≤ 75 символов"]
+    F --> G["Вычитка DeepSeek<br/>+ региональный словарь<br/>+ таблица исправлений"]
+    G --> H[".metrsrt рядом с видео<br/>или .srt + _титры.mp4"]
+    H --> I["Отсмотр титров<br/>MetrReview.exe"]
+    I --> J["Эфир: SoftLab FDOnAir<br/>плашка у часов"]
+    K["config.ini"] -.-> A
+    K -.-> G
 ```
-видео ──► ffmpeg (WAV 16 кГц) ──► faster-whisper large-v3 (GPU, пакетный режим, VAD)
-                                      │  слова с таймкодами
-                                      ▼
-              фильтр галлюцинаций + дозаполнение «дыр» в речи (asr_fix.py)
-                                      │
-                      проверка языка (lang_check.py): русский / не русский
-                                      │
-                       нарезка на титры (≤ 75 символов, ≤ 2 строк, 1–7 с)
-                                      │
-                    вычитка DeepSeek (пунктуация, регистр, имена из словаря)
-                                      │
-            <видео>.metrsrt  (архив)   или   .srt + <видео>_титры.mp4  («На титр»)
-```
+
+Подробнее — [docs/ARCHITECTURE_RU.md](docs/ARCHITECTURE_RU.md).
 
 Основные решения:
 
-- **faster-whisper large-v3 на GPU.** В архиве — `BatchedInferencePipeline` (пакетный режим), в «На титр» — обычный. Звук режется ffmpeg’ом, речь отбирается VAD.
-- **Без подсказки (initial_prompt) в пакетном режиме.** С подсказкой из словаря модель пропускала целые реплики. Словарь имён применяется на этапе вычитки DeepSeek.
-- **Фильтр галлюцинаций** (`asr_fix.py`). Whisper в паузах «досочиняет» типичное: «Субтитры создавал DimaTorzok», «Продолжение следует», «Спасибо за просмотр». Такие предложения отбрасываются по шаблонам, плюс отсекаются сегменты с низкой уверенностью.
-- **Перепроверка тишины.** Если VAD видит речь, а слов в ней нет (дыра ≥ 1,5 с), этот кусок распознаётся заново последовательным режимом и дописывается.
-- **Определение марийской и другой нерусской речи** (`lang_check.py`). Язык определяется Whisper по трём 30-секундным окнам речи, а сам текст сверяется со словарём русских слов (доля найденных слов). Нерусские видео пропускаются, а не получают мусорные титры. Марийские передачи дополнительно исключаются по папкам (`backlog_exclude.txt`).
-- **Вычитка DeepSeek.** Пачками по 40 реплик, ответ в JSON, температура 0,1. Правка принимается, только если она похожа на исходник (длина и `difflib` ≥ 0,6), иначе остаётся как было. Если у DeepSeek закончились деньги (402), архивный обработчик не пишет титры без вычитки, а встаёт на паузу и показывает сообщение в окне статуса; в «На титр» при отсутствии ключа вычитка просто пропускается.
-- **Лимит 75 символов на весь титр** (обе строки вместе), настраивается в `settings.ini`, длинное делится по границам слов. Для показа титр длиннее 42 символов переносится на две примерно равные строки.
-- **Расширение .metrsrt.** Внутри обычный SRT, но плееры (VLC, Windows и т. д.) его не подхватывают сами, поэтому архивное видео не получает титры «молча» и без проверки. Программа отсмотра понимает и `.metrsrt`, и `.srt`.
-- **Замок GPU** (`autotitr.lock`, `msvcrt.locking`). «На титр» и архив делят видеокарту; у «На титр» приоритет, архив между файлами уступает очередь.
-- **Атомарная запись и защита правок.** Титры пишутся во временный файл и переименовываются. Файл, который правил или отсмотрел человек, конвейер больше не перезаписывает, даже при «Перераспознать» (`review_guard.py`).
-- **Перераспознавание** (`pereraspoznat.bat`, `redo_queue.py`): после пополнения словаря можно заново сделать папку, файл, всё старше даты или только файлы, где встречаются нужные слова.
+- **faster-whisper large-v3 на GPU.** «На титр» — последовательный режим с короткой подсказкой из словаря; архив — пакетный режим (быстрее), без подсказки. Режим архива переключается в `config.ini`.
+- **Фильтр галлюцинаций** (`asr_fix.py`): отбрасываются типичные «досочинённые» фразы («Субтитры создавал DimaTorzok», «Продолжение следует»…), а участки, где VAD слышит речь, но слов нет, распознаются заново.
+- **Определение нерусской речи** (`lang_check.py`): язык определяется Whisper, текст сверяется со словарём русских слов. Такие видео пропускаются, а не получают мусорные титры.
+- **Вычитка DeepSeek** пачками реплик, ответ в JSON. Правка принимается, только если похожа на исходник. До и после вычитки применяется таблица исправлений регионального словаря.
+- **Региональный словарь** — подключаемый набор файлов `pipeline/dictionaries/<регион>/`: список имён и названий, подсказка для Whisper и таблица исправлений. Пример — Марий Эл.
+- **Лимит 75 символов на весь титр** (`settings.ini`), одна строка для эфирной плашки.
+- **Расширение .metrsrt**: внутри обычный SRT, но плееры не подхватывают его сами — архивное видео не получает непроверенные титры «молча».
+- **Защита правок людей** (`review_guard.py`): файл, который правил или отсмотрел редактор, конвейер больше не перезаписывает.
+- **Замок GPU**: «На титр» и архив делят одну видеокарту, у «На титр» приоритет.
 
-## «Отсмотр титров»
+## Быстрый старт
 
-- Слева библиотека: поиск, фильтр по статусу и папке, «Следующий неотсмотренный», добавление своих папок. Статусы: ○ не отсмотрено, ◐ правки сохранены, ● отсмотрено / в работе.
-- Плеер на libmpv, титры показываются в полосе под картинкой и сразу меняются при правке текста.
-- Редактор реплики: разделить, объединить, вставить, удалить, сдвиг начала и конца по 0,1 с или «= позиция видео», поиск и замена по файлу, отмена и повтор, счётчик символов с подсветкой лимита.
-- Горячие клавиши (F1 в программе): `Ctrl+Пробел` пауза, `Ctrl+Enter` «сохранить, отсмотрено, дальше», `Ctrl+K` разделить, `Ctrl+J` объединить, `Ctrl+Z / Ctrl+Y` и т. д.
-- На общем ресурсе (`METR_REVIEW_DIR`): отметки статуса, блокировки «в работе у …» с пульсом (устаревают за 3 минуты), резервные копии исходных титров перед первой правкой, журнал действий. Если программа вылетела, правки остаются в локальном черновике.
-- Один portable-файл: Python и libmpv внутри, на другом компьютере ничего ставить не нужно.
-
-## Требования
-
-**Конвейер** (Windows 10/11): Python 3.10+, видеокарта NVIDIA с ≥ 8 ГБ памяти (проверено на RTX A4000 16 ГБ), CUDA 12, [ffmpeg](https://ffmpeg.org/) (`AUTOTITR_FFMPEG` — путь к ffmpeg.exe, по умолчанию `C:\Program Files\FFmpeg\bin\ffmpeg.exe`), ключ [DeepSeek API](https://platform.deepseek.com/).
-
-**Программа отсмотра**: Windows 10/11; для сборки — Python 3.13, libmpv, PyInstaller.
-
-## Установка конвейера
+Windows 10/11, Python 3.10+, видеокарта NVIDIA, ffmpeg, ключ DeepSeek API. Подробно: [docs/INSTALL_RU.md](docs/INSTALL_RU.md).
 
 ```powershell
-cd pipeline
-python -m venv venv
-venv\Scripts\pip install -r requirements.txt
-python ..\tools\get_ru_words.py          # словарь для проверки языка (≈18 МБ)
-copy settings.example.ini settings.ini
-copy glossary.example.txt glossary.txt   # необязательно: имена и термины
-copy backlog_exclude.example.txt backlog_exclude.txt   # необязательно: что пропускать
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+notepad pipeline\config.ini          # свои папки, ffmpeg, путь к файлу с ключом
+pipeline\venv\Scripts\python.exe pipeline\autotitr.py --check-config
+pipeline\venv\Scripts\pythonw.exe pipeline\backlog_gui.py
 ```
 
-Модель large-v3 скачивается при первом запуске (или положите её в `pipeline\models\large-v3`).
+Все пути станции задаются в `pipeline/config.ini` ([образец с пояснениями](pipeline/config.example.ini)); переменные окружения прежних версий продолжают работать. Описание настроек — [docs/CONFIG_RU.md](docs/CONFIG_RU.md).
 
-**Ключ DeepSeek** хранится только вне репозитория. Берётся по порядку из: переменной окружения `DEEPSEEK_API_KEY`, файла `pipeline\.env` (строка `DEEPSEEK_API_KEY=...`), файла по пути из `DEEPSEEK_KEY_FILE` (по умолчанию `C:\deepseek\key.txt`), `~/.deepseek/config.toml`. `.env` и ключи в `.gitignore`.
+## Документация
 
-Запуск:
-
-```powershell
-# «На титр»: опрашивает папку AUTOTITR_WATCH, обычно по задаче планировщика раз в несколько минут
-venv\Scripts\python.exe autotitr.py
-# архив: непрерывно, GPU делится с «На титр»
-venv\Scripts\pythonw.exe backlog.py
-# окно статуса
-venv\Scripts\pythonw.exe backlog_gui.py
-```
-
-## Настройка
-
-| Что | Где | Пример |
-|---|---|---|
-| Папка «На титр» (вход, результаты в `Готово\`) | `AUTOTITR_WATCH` | `\\server\share\На титр` |
-| Архивные папки | `METR_ARCHIVE_ROOTS` | `Программы=\\server\share\Prog;Новости=D:\news` |
-| ffmpeg / ffprobe | `AUTOTITR_FFMPEG`, `AUTOTITR_FFPROBE` | `C:\ffmpeg\bin\ffmpeg.exe` |
-| Лимит символов в титре | `settings.ini`, `макс_символов_в_титре` | `75` |
-| Словарь имён | `glossary.txt` рядом со скриптом и `словарь.txt` в папке «На титр» (объединяются) | по слову на строку |
-| Исключения архива | `backlog_exclude.txt` | подстрока пути на строку |
-| Общее хранилище отсмотра | `METR_REVIEW_DIR` (в обоих модулях) | `\\server\share\_titry_otsmotr` |
-| Папки отсмотра по умолчанию | `METR_REVIEW_ROOTS` (через `;`) или кнопка «Добавить папку…» | |
-| Где лежит `settings.ini` конвейера для отсмотра | `AUTOTITR_DIR` | `D:\autotitr` |
-| Словарь для Ctrl+D | `METR_GLOSSARY` | путь к `словарь.txt` |
-
-В коде в качестве значений по умолчанию остались примеры путей ГАУК «МЭТР» (`\\Video\H\...`) — это просто образцы, замените их своими переменными окружения.
-
-## Сборка программы отсмотра
-
-```powershell
-cd reviewer
-# положите рядом libmpv-2.dll и vulkan-1.dll (см. комментарий в build.ps1)
-powershell -ExecutionPolicy Bypass -File build.ps1
-```
-
-Готовый `MetrReview.exe` (≈ 61 МБ) — в [Releases](../../releases). Его можно запускать прямо с сетевой папки или копировать на любой компьютер с Windows 10/11.
+- [Установка](docs/INSTALL_RU.md) и [системные требования](docs/SYSTEM_REQUIREMENTS_RU.md)
+- [Настройки config.ini](docs/CONFIG_RU.md)
+- [Руководство: окно статуса, «Отсмотр титров», эфирный модуль SoftLab](docs/USER_GUIDE_RU.md)
+- [Региональный словарь: как вести и подключать](docs/GLOSSARY_RU.md)
+- [Архитектура](docs/ARCHITECTURE_RU.md)
+- [Вопросы и ответы](docs/FAQ_RU.md)
+- [История изменений](CHANGELOG.md)
 
 ## Структура репозитория
 
 ```
-pipeline/    конвейер: autotitr.py, backlog.py, backlog_gui.py, redo_queue.py,
-             asr_fix.py, lang_check.py, review_guard.py, pereraspoznat.bat, примеры настроек
-reviewer/    программа «Отсмотр титров»: app.py, core.py, review_guard.py, иконка, build.ps1, Инструкция.txt
-tools/       get_ru_words.py — загрузка словаря
-docs/img/    скриншоты
+install.ps1          установка конвейера
+pipeline/            конвейер: autotitr.py, backlog.py, backlog_gui.py, redo_queue.py, config.py,
+                     asr_fix.py, lang_check.py, review_guard.py, config.example.ini, settings.example.ini
+pipeline/dictionaries/mari-el/   образец регионального словаря (terms.txt, prompt.txt, fixes.txt)
+reviewer/            «Отсмотр титров»: app.py, core.py, review_guard.py, build.ps1, Инструкция.txt
+softlab-module/      эфирный модуль SoftLab FDOnAir: скрипт, плашка, стили
+tools/               get_ru_words.py — словарь для проверки языка
+docs/                документация и скриншоты
 ```
 
-`review_guard.py` в `pipeline/` и `reviewer/` должен быть одинаковым: через него конвейер узнаёт, какие титры уже правили люди.
+`review_guard.py` в `pipeline/` и `reviewer/` должен быть одинаковым.
 
 ## Секреты и данные
 
-В репозитории нет ключей, паролей, логов, состояния обработки, титров и видео. Всё это перечислено в `.gitignore`.
+В репозитории нет ключей, паролей, логов, состояния обработки, титров, видео и текстов сценариев. Ключ DeepSeek хранится только вне папки программы — путь к файлу задаётся в `config.ini`.
 
-## Лицензия и автор
+## Лицензия, внедрение и автор
 
-[MIT](LICENSE). © 2026 **Михаил Пирогов, PirogovLab** — [pirogovlab.ru](https://pirogovlab.ru). Заметка о проекте: [pirogovlab.ru/blog/](https://pirogovlab.ru/blog/).
+Код распространяется по лицензии [MIT](LICENSE). © 2026 **Михаил Пирогов, PirogovLab** — [pirogovlab.ru](https://pirogovlab.ru).
+
+**Коммерческое внедрение и поддержка.** PirogovLab выполняет платную установку и настройку METR AutoTitr на оборудовании телеканала, подключение к архиву и эфирной системе, составление регионального словаря, обучение редакторов и дальнейшую поддержку и доработку под задачи канала. Условия — по запросу через [pirogovlab.ru](https://pirogovlab.ru).
+
+Заметка о проекте: [Автоматические титры для телеархива](https://pirogovlab.ru/blog/2026-12-14-metr-autotitr/).
 
 ---
 
 ## English summary
 
-**metr-autotitr** is an automatic Russian subtitling pipeline for a TV archive plus a desktop review app.
+**METR AutoTitr 2.0** is an automatic Russian subtitling system for TV stations: a GPU pipeline, a desktop review app and an on-air module for the SoftLab FDOnAir titler.
 
-- **Pipeline (`pipeline/`).** ffmpeg → faster-whisper **large-v3** on an NVIDIA GPU (batched inference, VAD) → hallucination filter (“Subtitles by DimaTorzok”, etc.) and re-check of silent gaps where VAD hears speech but no words came out → Russian / non-Russian detection (Whisper language windows + dictionary hit ratio) → cue splitting (≤ 75 chars per cue, ≤ 2 lines) → **DeepSeek** proofreading with a glossary of names → `.metrsrt` sidecar (plain SRT with a custom extension, so players do not pick it up silently). A separate “На титр” folder watcher also burns subtitles into a copy of the video. A GPU lock lets both jobs share one card; a status window shows progress, DeepSeek health/balance and ETA.
-- **Reviewer app (`reviewer/`).** Tkinter + libmpv, packaged as a single portable `MetrReview.exe` (see Releases). Library with filters, live subtitle overlay, cue editor, hotkeys, atomic saves, central backups, per-file locks and statuses on a shared folder, and protection so the pipeline never overwrites human-edited files. The UI is in Russian.
-- **Numbers.** 7 598 archive videos in the queue, 7 052 subtitled, 317 without speech, 228 non-Russian, 1 445 deliberately excluded (Mari-language programmes); recognition runs about 20–24× real time on one RTX A4000.
-- **Setup.** Windows 10/11, Python 3.10+, CUDA 12 GPU, ffmpeg, DeepSeek API key kept **outside** the repo (`DEEPSEEK_API_KEY` or `DEEPSEEK_KEY_FILE`). Paths are configured through environment variables (`AUTOTITR_WATCH`, `METR_ARCHIVE_ROOTS`, `METR_REVIEW_DIR`, …); the bundled defaults are examples from the author’s network share.
-- **License:** MIT. Author: Mikhail Pirogov, PirogovLab — https://pirogovlab.ru
+- **Pipeline (`pipeline/`).** ffmpeg → faster-whisper **large-v3** on an NVIDIA GPU → hallucination filter and gap refill → Russian / non-Russian detection → cue splitting (≤ 75 chars per cue) → **DeepSeek** proofreading with a pluggable **regional dictionary** (names, a short Whisper prompt and a fix-up table; Mari El is included as a sample) → `.metrsrt` sidecar files in the archive, or `.srt` + burned-in MP4 for the “На титр” drop folder. All station paths live in `pipeline/config.ini`; `install.ps1` sets up the environment.
+- **Reviewer (`reviewer/`).** Tkinter + libmpv, shipped as a single portable `MetrReview.exe`. Human edits are never overwritten by the pipeline.
+- **On-air module (`softlab-module/`).** Shows the `.metrsrt` cues as a single-line subtitle on a plate next to the on-screen clock.
+- **Numbers (15 Dec 2026).** 7 093 archive videos subtitled; recognition ≈ 23.7× real time on one RTX A4000; raw WER 2.3 % on 4 test clips.
+- **License:** MIT. Commercial deployment, customisation and support by PirogovLab on request. Author: Mikhail Pirogov, PirogovLab — https://pirogovlab.ru

@@ -97,7 +97,7 @@ except Exception as _ex:      # noqa
     mpv = None
     MPV_ERR = str(_ex)
 
-VERSION = "1.0"
+VERSION = "2.0.0"
 APP_TITLE = "Отсмотр титров — МЭТР"
 LOGF = os.path.join(core.LOCAL, "error.log")
 
@@ -1980,7 +1980,10 @@ class App:
             except tk.TclError:
                 pass
         word = word.strip(" \t\n.,;:!?«»\"'()—–")
-        w = simpledialog.askstring("Добавить в словарь", "Слово или имя для словаря автотитров\n(\\\\video\\H\\На титр\\словарь.txt):", initialvalue=word, parent=self.root)
+        if not core.GLOSSARY:
+            messagebox.showinfo(APP_TITLE, "Словарь не задан.\nУкажите путь к словарю переменной METR_GLOSSARY\nили в config.ini конвейера ([папки] на_титр или [словарь] общий_словарь).")
+            return
+        w = simpledialog.askstring("Добавить в словарь", "Слово или имя для словаря автотитров\n(" + core.GLOSSARY + "):", initialvalue=word, parent=self.root)
         if not w or not w.strip():
             return
         try:

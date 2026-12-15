@@ -5,7 +5,7 @@
 и обработчика (backlog.py). Сам ничего не распознаёт — только кладёт задания в state/redo_queue.json.
 Обработчик берёт задания из этой очереди раньше обычного архива.
 """
-import os, sys, json, time, difflib, re, msvcrt, ntpath
+import os, sys, json, time, difflib, re, msvcrt
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -17,32 +17,16 @@ except Exception:
     rg = None
 
 STATE = at.STATE
+STATE.mkdir(parents=True, exist_ok=True)
 QUEUE = STATE / "redo_queue.json"
 QLOCK = STATE / "redo_queue.lock"
 STATUS = STATE / "backlog_status.json"
 DURS = STATE / "backlog_durations.json"
 GLOSS_SNAP = STATE / "glossary_snapshot.json"
-EXCL = BASE / "backlog_exclude.txt"
-def roots_from_env(default):
-    """Архивные папки. Пример по умолчанию — папки ГАУК «МЭТР»; свои задайте переменной
-    METR_ARCHIVE_ROOTS="Название=путь;Название=путь" (если «Название=» не указано, берётся имя папки)."""
-    raw = os.environ.get("METR_ARCHIVE_ROOTS", "").strip()
-    if not raw:
-        return list(default)
-    out = []
-    for part in raw.split(";"):
-        part = part.strip()
-        if not part:
-            continue
-        name, sep, path = part.partition("=")
-        if not sep:        # только путь, без названия
-            name, path = (ntpath.basename(part.rstrip("\\/")) or part), part
-        out.append((name.strip(), path.strip()))
-    return out or list(default)
-
-
-ROOTS = roots_from_env([("Программы МЭТР", r"\\Video\H\Промограммы МЭТР"), ("Новости / Сюжеты", r"\\Video\H\Новости\Сюжеты")])
-NA_TITR = Path(os.environ.get("AUTOTITR_WATCH", r"\\video\H\На титр"))
+EXCL = cfg.exclude_file()
+import config as cfg          # архивные папки: config.ini [папки] архив или METR_ARCHIVE_ROOTS
+ROOTS = cfg.archive_roots()
+NA_TITR = at.WATCH
 SKIP_DIRS = {"#recycle", "@eadir", "$recycle.bin", "system volume information", ".@__thumb", "готово"}
 
 
@@ -128,7 +112,7 @@ def srt_for(video):
     v = Path(video)
     if is_na_titr(v):
         return v.parent / "Готово" / (v.stem + ".srt") if v.parent.name.lower() != "готово" else v.with_suffix(".srt")
-    return v.with_name(v.stem + ".metrsrt")
+    return v.with_name(v.stem + cfg.out_ext())
 
 
 def list_videos(folder):

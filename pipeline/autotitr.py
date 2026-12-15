@@ -11,18 +11,20 @@ import os, sys, re, json, time, glob, shutil, difflib, subprocess, logging, argp
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-# Папка «На титр»: сюда кладут видео, сюда же пишутся результаты (Готово\). Пример пути — переопределяется переменной AUTOTITR_WATCH.
-WATCH = Path(os.environ.get("AUTOTITR_WATCH", r"\\video\H\На титр"))
+sys.path.insert(0, str(BASE))
+VERSION = "2.0.0"
+import config as cfg          # настройки из config.ini (v2.0), переменные окружения имеют приоритет
+WATCH = cfg.watch_folder()
 OUTDIR_NAME = "Готово"
 WORK = BASE / "work"
 STATE = BASE / "state"
 LOGDIR = BASE / "logs"
-MODEL_DIR = BASE / "models" / "large-v3"
-FFMPEG = os.environ.get("AUTOTITR_FFMPEG", r"C:\Program Files\FFmpeg\bin\ffmpeg.exe")
-FFPROBE = os.environ.get("AUTOTITR_FFPROBE", str(Path(FFMPEG).with_name("ffprobe.exe")))
+MODEL_DIR = cfg.model_dir()
+FFMPEG = cfg.ffmpeg()
+FFPROBE = cfg.ffprobe()
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".mxf", ".mpg", ".mpeg", ".ts", ".m2ts", ".m4v", ".wmv", ".webm", ".flv", ".mts"}
-DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-DEEPSEEK_MODEL = "deepseek-chat"
+DEEPSEEK_URL = cfg.get("deepseek", "адрес", "https://api.deepseek.com/chat/completions")
+DEEPSEEK_MODEL = cfg.get("deepseek", "модель", "deepseek-chat")
 BATCH = 40
 MAX_LINES = 2
 MIN_DUR, MAX_DUR = 1.0, 7.0
@@ -62,7 +64,7 @@ def load_key():
             m = re.match(r"\s*DEEPSEEK_API_KEY\s*=\s*(.+?)\s*$", line)
             if m:
                 return m.group(1).strip().strip('"').strip("'")
-    kt = Path(os.environ.get("DEEPSEEK_KEY_FILE", r"C:\deepseek\key.txt"))   # файл с одним ключом, вне репозитория
+    kt = cfg.key_file() or Path(r"C:\deepseek\key.txt")   # путь к файлу с ключом: config.ini [deepseek] файл_ключа или DEEPSEEK_KEY_FILE
     if kt.exists():
         v = kt.read_text(encoding="utf-8-sig").strip()
         if v:
@@ -76,12 +78,13 @@ def load_key():
     return None
 
 def load_glossary():
-    """Основной словарь: \\video\\H\\На титр\\словарь.txt (его правят все, кто кладёт видео).
-    Дополнительно, если есть, подмешивается glossary.txt рядом со скриптом.
+    r"""Словари имён и названий (список файлов задаёт config.ini, раздел [словарь]):
+    общий словарь.txt в папке «На титр» (его правят все, кто кладёт видео), glossary.txt рядом с программой
+    и региональный словарь dictionaries\<регион>\terms.txt.
     Пустые строки и строки, начинающиеся с #, пропускаются. Списки объединяются, без повторов.
     Файл словаря не обрабатывается как видео и никогда не перемещается и не удаляется.
     """
-    paths = [WATCH / "словарь.txt", BASE / "glossary.txt"]
+    paths = cfg.glossary_files()   # общий словарь.txt в папке «На титр», glossary.txt и региональный словарь (config.ini [словарь])
     seen, out = set(), []
     used = []
     for p in paths:
@@ -107,6 +110,289 @@ def load_glossary():
         log.info("словарь пуст (только комментарии): %s", "; ".join(used))
     return out
 
+
+# ───────── словарь: короткая подсказка для Whisper и отбор записей для DeepSeek ─────────
+PROMPT_GLOSSARY_FILE = cfg.prompt_file()
+PROMPT_MAX_TOKENS = 215   # подсказка Whisper ограничена ~224 токенами (половина max_length)
+_prompt_cache = {}
+
+
+def _read_list(p):
+    try:
+        lines = p.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return []
+    return [w.strip() for w in lines if w.strip() and not w.strip().startswith("#")]
+
+
+def _ntokens(text):
+    try:
+        from tokenizers import Tokenizer
+        key = str(MODEL_DIR)
+        if key not in _prompt_cache:
+            _prompt_cache[key] = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+        return len(_prompt_cache[key].encode(" " + text.strip(), add_special_tokens=False).ids)
+    except Exception:
+        return int(len(text) / 2.2) + 1   # грубая оценка, если токенизатор недоступен
+
+
+def prompt_glossary(glossary):
+    """Записи для initial_prompt Whisper: glossary_prompt.txt (самые частые названия и имена),
+    иначе начало общего словаря. Список обрезается, чтобы подсказка уместилась в лимит токенов."""
+    terms = _read_list(PROMPT_GLOSSARY_FILE) if PROMPT_GLOSSARY_FILE.exists() else []
+    if not terms:
+        terms = list(glossary)
+    seen, out = set(), []
+    for t in terms:
+        if t.casefold() not in seen:
+            seen.add(t.casefold()); out.append(t)
+    while out and _ntokens("Термины и имена: " + ", ".join(out) + ".") > PROMPT_MAX_TOKENS:
+        out.pop()
+    return out
+
+
+_REL_WORD = re.compile(r"[а-яёa-z0-9]+(?:-[а-яёa-z0-9]+)*", re.I)
+_REL_ENDS = ("ого", "ему", "ыми", "ими", "ами", "ями", "ой", "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие",
+             "ом", "ем", "ах", "ях", "ов", "ев", "ам", "ям", "ы", "и", "а", "я", "у", "ю", "е", "о")
+_rel_cache = {"key": None, "prep": None}
+
+
+def _rel_n(s):
+    return s.lower().replace("ё", "е")
+
+
+def _rel_ph(s):
+    """Грубый «фонетический» вид: без й/ь/ъ, ю→у, я→а, э→е — чтобы ловить искажения распознавания."""
+    s = _rel_n(s)
+    for a, b in (("ю", "у"), ("я", "а"), ("й", ""), ("ь", ""), ("ъ", ""), ("э", "е"), ("-", ""), (" ", "")):
+        s = s.replace(a, b)
+    return s
+
+
+def _rel_stem(w):
+    w = _rel_n(w)
+    for suf in _REL_ENDS:
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[:-len(suf)]
+    return w
+
+
+def _rel_prepare(glossary):
+    key = tuple(glossary)
+    if _rel_cache["key"] == key:
+        return _rel_cache["prep"]
+    ents, exact, phon, single = [], {}, {}, {}
+    for term in glossary:
+        words = [_rel_n(w) for w in _REL_WORD.findall(term)]
+        if not words:
+            continue
+        joined = "".join(words)
+        ei = len(ents)
+        ph = _rel_ph(joined)
+        ents.append((term, words, joined, ph))
+        exact.setdefault(joined, set()).add(ei)
+        if len(ph) >= 4:
+            for i in range(len(ph) - 1):
+                phon.setdefault(ph[i:i + 2], set()).add(ei)
+        if len(words) == 1:
+            single.setdefault(_rel_stem(joined), set()).add(ei)
+    prep = dict(ents=ents, exact=exact, phon=phon, single=single)
+    _rel_cache.update(key=key, prep=prep)
+    return prep
+
+
+def relevant_glossary(glossary, texts, max_terms=120):
+    """Записи словаря, относящиеся к распознанному тексту пачки: точное совпадение,
+    совпадение с учётом окончания, похожее (искажённое) написание. Плюс всегда — короткая
+    часть словаря (самые частые названия: «Марий Эл», «Йошкар-Ола» и т. п.)."""
+    if not glossary:
+        return []
+    if len(glossary) <= 60:
+        return list(glossary)   # маленький словарь — как раньше, целиком
+    P = _rel_prepare(glossary)
+    ents = P["ents"]
+    toks = [_rel_n(w) for w in _REL_WORD.findall(" ".join(texts))]
+    found = {}
+
+    def mark(ei, score):
+        if score > found.get(ei, 0):
+            found[ei] = score
+
+    wins = set()
+    for i in range(len(toks)):
+        for L in range(1, 5):
+            if i + L > len(toks):
+                break
+            wins.add((L, "".join(toks[i:i + L])))
+    for L, w in wins:
+        for ei in P["exact"].get(w, ()):
+            mark(ei, 1.0)
+        if L == 1 and len(_rel_stem(w)) >= 4:
+            for ei in P["single"].get(_rel_stem(w), ()):
+                mark(ei, 0.95)
+        if len(w) < 5:
+            continue
+        pw = _rel_ph(w)
+        if len(pw) < 4:
+            continue
+        cand = set()
+        for i in range(len(pw) - 1):
+            cand |= P["phon"].get(pw[i:i + 2], set())
+        for ei in cand:
+            if found.get(ei, 0) >= 0.95:
+                continue
+            term, words, joined, pe = ents[ei]
+            if len(words) > L + 1 or L > len(words) + 1:
+                continue
+            if abs(len(pw) - len(pe)) > max(2, int(0.3 * len(pe))):
+                continue
+            # начало слова обычно распознаётся верно: требуем совпадения первой буквы
+            # в обычном или «фонетическом» виде (иначе слишком много случайных совпадений)
+            if pw[:1] != pe[:1] and w[:1] != joined[:1]:
+                continue
+            r = difflib.SequenceMatcher(None, pw, pe, autojunk=False).ratio()
+            thr = 0.8 if min(len(pw), len(pe)) >= 6 else 0.84
+            if r >= thr:
+                mark(ei, r * 0.9)
+    out = list(prompt_glossary(glossary))
+    seen = set(_rel_n(t) for t in out)
+    for ei in sorted(found, key=lambda e: -found[e]):
+        t = ents[ei][0]
+        if _rel_n(t) not in seen:
+            out.append(t); seen.add(_rel_n(t))
+        if len(out) >= max_terms:
+            break
+    return out
+
+
+# ───────── исправления известных ошибок распознавания и пробелов у дефиса ─────────
+FIXES_FILE = cfg.fixes_file()
+
+
+def _fix_case(src, dst):
+    letters = [c for c in src if c.isalpha()]
+    if len(letters) > 1 and all(c.isupper() for c in letters):
+        return dst.upper()
+    if src[:1].isupper() and dst[:1].islower():
+        return dst[:1].upper() + dst[1:]
+    return dst
+
+
+def _expand_cases(left, right):
+    """'Ежкорол[е|ы]' => 'Йошкар-Ол[е|ы]' -> пары по падежам; без скобок — одна пара."""
+    ml = re.fullmatch(r"(.*?)\[([^\]]+)\](.*)", left)
+    mr = re.fullmatch(r"(.*?)\[([^\]]+)\](.*)", right)
+    if ml and mr:
+        ls, rs = ml.group(2).split("|"), mr.group(2).split("|")
+        if len(ls) == len(rs):
+            return [(ml.group(1) + a + ml.group(3), mr.group(1) + b + mr.group(3)) for a, b in zip(ls, rs)]
+    return [(left, right)]
+
+
+def load_fixes():
+    """Таблица из glossary_fixes.txt: список (regex, варианты_замены)."""
+    rules = []
+    if not FIXES_FILE.exists():
+        return rules
+    try:
+        lines = FIXES_FILE.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as ex:
+        log.warning("не удалось прочитать %s: %s", FIXES_FILE, ex)
+        return rules
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=>" not in line:
+            continue
+        left, right = [x.strip() for x in line.split("=>", 1)]
+        if not left or not right:
+            continue
+        for variant in re.split(r"\|(?![^\[]*\])", left):   # «|» внутри [...] — список падежей
+            variant = variant.strip()
+            if not variant:
+                continue
+            for a, b in _expand_cases(variant, right):
+                parts = [re.escape(x) for x in a.split()]
+                body = r"\s+".join(parts)
+                # дефис внутри варианта может быть записан с пробелами: Йошкар -Алы
+                body = body.replace(r"\-", r"\s*-\s*")
+                rx = re.compile(r"(?<![\w-])" + body + r"(?![\w-])", re.I)
+                rules.append((rx, b, a))
+    return rules
+
+
+def _hyphen_compounds(glossary):
+    comps = set()
+    for term in glossary or []:
+        for w in term.split():
+            w = w.strip("«»\"(),.;:")
+            if "-" in w.strip("-") and len(w) >= 4:
+                comps.add(w)
+    return sorted(comps, key=len, reverse=True)
+
+
+_hyph_cache = {"key": None, "rules": None}
+
+
+def _hyphen_rules(glossary):
+    """Составные слова словаря через дефис; у последней части допускается падежное окончание
+    (Мари-Турекского, Йошкар-Олинский)."""
+    key = tuple(glossary or [])
+    if _hyph_cache["key"] == key:
+        return _hyph_cache["rules"]
+    rules = []
+    for comp in _hyphen_compounds(glossary):
+        parts = comp.split("-")
+        if any(not x for x in parts):
+            continue
+        last = parts[-1]
+        if last.isalpha() and len(last) >= 3:
+            stem = last[:-1] if last[-1].lower() in "аяоеыийь" and len(last) >= 4 else last
+            if stem.lower().endswith("ск") is False and last.lower().endswith(("ская", "ский", "ское")):
+                stem = last[:-2]
+            last_rx = re.escape(stem) + r"[А-ЯЁа-яё]{0,5}"
+        else:
+            last_rx = re.escape(last)
+        body = r"\s*-\s*".join([re.escape(x) for x in parts[:-1]] + [last_rx])
+        rx = re.compile(r"(?<![\w-])" + body + r"(?![\w-])", re.I)
+        rules.append((rx, comp))
+    _hyph_cache.update(key=key, rules=rules)
+    return rules
+
+
+def apply_fixes(text, glossary=None, fixes=None):
+    """Детерминированные исправления: таблица glossary_fixes.txt + «Йошкар -Оле» -> «Йошкар-Оле»
+    для составных названий из словаря. Возвращает исправленный текст."""
+    if not text:
+        return text
+    fixes = load_fixes() if fixes is None else fixes
+    for rx, dst, srcv in fixes:
+        def _sub(m, dst=dst):
+            return _fix_case(m.group(0), dst)
+        text = rx.sub(_sub, text)
+    for rx, comp in _hyphen_rules(glossary):
+        def _sub2(m):
+            g = m.group(0)
+            if "-" not in g or not re.search(r"\s-|\-\s", g):
+                return g
+            return re.sub(r"\s*-\s*", "-", g)
+        text = rx.sub(_sub2, text)
+    return text
+
+
+def apply_fixes_list(texts, glossary=None):
+    try:
+        fixes = load_fixes()
+        out, n = [], 0
+        for t in texts:
+            f = apply_fixes(t, glossary, fixes)
+            if f != t:
+                n += 1
+                log.info("  исправление по таблице: «%s» → «%s»", t.replace("\n", " "), f.replace("\n", " "))
+            out.append(f)
+        return out
+    except Exception as ex:
+        log.warning("исправления по таблице не удались: %s", ex)
+        return list(texts)
 
 SETTINGS = BASE / "settings.ini"
 DEFAULT_LINE_MAX = 75
@@ -211,15 +497,20 @@ def get_model():
         setup_cuda_dlls()
         from faster_whisper import WhisperModel
         t = time.time()
-        src = str(MODEL_DIR) if (MODEL_DIR / "model.bin").exists() else "large-v3"
-        _model = WhisperModel(src, device="cuda", compute_type="float16")
-        log.info("модель large-v3 загружена на GPU за %.1f с", time.time() - t)
+        src = str(MODEL_DIR) if (MODEL_DIR / "model.bin").exists() else cfg.model_name()
+        dev = cfg.device()
+        kw = dict(device=dev, compute_type=cfg.compute_type())
+        if dev == "cuda":
+            kw["device_index"] = cfg.device_index()
+        _model = WhisperModel(src, **kw)
+        log.info("модель %s загружена (%s) за %.1f с", cfg.model_name(), dev, time.time() - t)
     return _model
 
 
 def transcribe(wav, glossary):
     model = get_model()
-    prompt = ("Термины и имена: " + ", ".join(glossary) + ".") if glossary else None
+    pg = prompt_glossary(glossary) if glossary else []
+    prompt = ("Термины и имена: " + ", ".join(pg) + ".") if pg else None
     segs, info = model.transcribe(
         str(wav), language="ru", beam_size=5, vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=200),
@@ -452,7 +743,14 @@ def sane(raw, fixed):
 
 
 def proofread(texts, glossary):
-    """texts: list[str] -> list[str] той же длины. Откат на исходник при любом сбое."""
+    """texts: list[str] -> list[str] той же длины. Откат на исходник при любом сбое.
+    До и после вычитки — исправления по таблице glossary_fixes.txt и пробелов у дефиса."""
+    texts = apply_fixes_list(texts, glossary)
+    result = _proofread_ds(texts, glossary)
+    return apply_fixes_list(result, glossary)
+
+
+def _proofread_ds(texts, glossary):
     key = load_key()
     if not key:
         log.warning("DeepSeek API-ключ не найден — вычитка пропущена")
@@ -462,10 +760,15 @@ def proofread(texts, glossary):
     for off in range(0, len(texts), BATCH):
         idx = list(range(off, min(off + BATCH, len(texts))))
         items = [(n + 1, texts[i].replace("\n", " ")) for n, i in enumerate(idx)]
+        try:
+            gl_batch = relevant_glossary(glossary, [t for _, t in items]) if glossary else glossary
+        except Exception as ex:
+            log.warning("отбор словаря не удался (%s), передаю словарь целиком", type(ex).__name__)
+            gl_batch = glossary
         ok = None
         for attempt in range(3):
             try:
-                resp = ds_call(key, items, glossary)
+                resp = ds_call(key, items, gl_batch)
                 if (len(resp) == len(items) and [int(x["id"]) for x in resp] == [i for i, _ in items]):
                     ok = resp
                     break
@@ -611,10 +914,48 @@ def process(src, outdir, glossary):
              src.name, len(cues), t2 - t0, t3 - t2, t4 - t3, time.time() - t0)
 
 
+def check_config():
+    """Печатает действующие настройки и проверяет пути. Ключ API не выводится."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    print("METR AutoTitr", VERSION)
+    print(cfg.summary())
+    problems = []
+    if not WATCH.exists():
+        problems.append(f"папка «На титр» недоступна: {WATCH}")
+    roots = cfg.archive_roots()
+    if not roots:
+        problems.append("архивные папки не заданы (config.ini [папки] архив) — архивный обработчик ничего не найдёт")
+    for name, p in roots:
+        if not os.path.isdir(p):
+            problems.append(f"архивная папка недоступна: {name} = {p}")
+    if not Path(FFMPEG).exists() and not shutil.which(FFMPEG):
+        problems.append(f"ffmpeg не найден: {FFMPEG}")
+    k = load_key()
+    print("ключ DeepSeek:", "найден" if k else "НЕ найден (вычитка будет пропущена)")
+    gl = load_glossary()
+    print("записей в словаре:", len(gl))
+    for f in cfg.glossary_files():
+        print("   ", "есть " if Path(f).exists() else "нет  ", f)
+    if problems:
+        print("Замечания:")
+        for p in problems:
+            print("  -", p)
+        return 1
+    print("Пути в порядке.")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-wait", action="store_true", help="не ждать стабилизации размера (для тестов)")
+    ap.add_argument("--check-config", action="store_true", help="показать действующие настройки и проверить пути")
+    ap.add_argument("--version", action="version", version="METR AutoTitr " + VERSION)
     args = ap.parse_args()
+    if args.check_config:
+        return check_config()
 
     import msvcrt
     lockf = open(BASE / "autotitr.lock", "w")
@@ -663,4 +1004,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
