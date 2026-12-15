@@ -23,8 +23,8 @@ QLOCK = STATE / "redo_queue.lock"
 STATUS = STATE / "backlog_status.json"
 DURS = STATE / "backlog_durations.json"
 GLOSS_SNAP = STATE / "glossary_snapshot.json"
-EXCL = cfg.exclude_file()
 import config as cfg          # архивные папки: config.ini [папки] архив или METR_ARCHIVE_ROOTS
+EXCL = cfg.exclude_file()
 ROOTS = cfg.archive_roots()
 NA_TITR = at.WATCH
 SKIP_DIRS = {"#recycle", "@eadir", "$recycle.bin", "system volume information", ".@__thumb", "готово"}
